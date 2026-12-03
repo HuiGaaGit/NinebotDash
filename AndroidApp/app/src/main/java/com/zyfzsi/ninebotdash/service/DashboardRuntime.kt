@@ -1,3 +1,4 @@
+// Modified 2026-12-02: Android media backgrounds.
 // Copyright (c) 2026 Fancy (zyfzsi) <https://github.com/zyfzsi/NinebotDash>
 // SPDX-License-Identifier: GPL-3.0-only
 // Licensed under the GNU General Public License v3.0 with additional terms under Section 7 (see NOTICE).
@@ -85,6 +86,8 @@ import com.zyfzsi.ninebotdash.core.update.AppUpdateChecker
 import com.zyfzsi.ninebotdash.http.AndroidHttpPreviewServer
 import com.zyfzsi.ninebotdash.http.PreviewStatusPayload
 import com.zyfzsi.ninebotdash.nav.AndroidDarkMapTileManager
+import com.zyfzsi.ninebotdash.renderer.ThemeBackgroundStore
+import com.zyfzsi.ninebotdash.renderer.VIDEO_BACKGROUND_FRAME_MS
 import com.zyfzsi.ninebotdash.renderer.AndroidDashboardRenderer
 import com.zyfzsi.ninebotdash.renderer.screenProfile
 import com.zyfzsi.ninebotdash.sensor.AndroidLocationMotionProvider
@@ -284,6 +287,8 @@ class DashboardRuntime private constructor(private val appContext: Context) {
     private val renderLock = Any()
 
     private val renderer = AndroidDashboardRenderer(appContext)
+    // Wallpaper is for local display and the instrument, not the LAN HTTP endpoint.
+    private val publicPreviewRenderer by lazy { AndroidDashboardRenderer(appContext, allowCustomBackgrounds = false) }
     private val simulator = DemoRideSimulator()
     private val displayAnimator = DisplayTelemetryAnimator()
     private val nitroEngine = NitroBoostEngine()
@@ -321,6 +326,7 @@ class DashboardRuntime private constructor(private val appContext: Context) {
     @Volatile
     private var appForeground = true
     private var renderTimer: ScheduledFuture<*>? = null
+    @Volatile private var renderCadenceFps = 0
     private var lastTickUptime = uptimeSec()
     private var lastHttpPreviewEncodeUptime = 0.0
     private var lastHttpStatusUpdateUptime = 0.0
@@ -1910,9 +1916,11 @@ class DashboardRuntime private constructor(private val appContext: Context) {
 
     // MARK: - Render Loop
 
-    private fun startRenderTimer(fps: Int) {
-        renderTimer?.cancel(false)
+    @Synchronized private fun startRenderTimer(fps: Int) {
         val clamped = fps.coerceIn(12, 60)
+        if (clamped == renderCadenceFps && renderTimer?.isCancelled == false) return
+        renderCadenceFps = clamped
+        renderTimer?.cancel(false)
         val intervalNs = (1_000_000_000.0 / clamped.toDouble()).roundToLong()
         renderTimer = renderExecutor.scheduleAtFixedRate({
             runCatching { tickRender() }
@@ -1931,6 +1939,13 @@ class DashboardRuntime private constructor(private val appContext: Context) {
 
         val state = _uiState.value
         val stats = streamer.stats
+        val backgroundInterval = if (appForeground || state.isStreamingToNinebot) {
+            ThemeBackgroundStore.frameInterval(appContext, state.selectedTheme)
+        } else null
+        val videoBackground = backgroundInterval == VIDEO_BACKGROUND_FRAME_MS
+        // Local preview ticks faster, but streamer retains the instrument's existing send and congestion caps.
+        val desiredRenderCadence = if (videoBackground) maxOf(30, state.targetFps) else state.targetFps.coerceIn(12, 60)
+        if (desiredRenderCadence != renderCadenceFps) startRenderTimer(desiredRenderCadence)
         var snap: TelemetrySnapshot
         var rawBleSpeed: Double? = null
         var compensatedSpeedForDiag: Double? = null
@@ -2272,7 +2287,9 @@ class DashboardRuntime private constructor(private val appContext: Context) {
             theme = state.selectedTheme,
             uptime = now,
             antiPreempt = state.antiPreemptKeepalive || stats.portConflictDetected,
-            antiPreemptInterval = if (state.dashboardModel.codec == NinebotTransportCodec.JPEG_UDP) 0.30 else 0.20
+            antiPreemptInterval = if (state.dashboardModel.codec == NinebotTransportCodec.JPEG_UDP) 0.30 else 0.20,
+            animatedBackground = backgroundInterval != null,
+            videoBackground = videoBackground
         )
 
         if ((needHttpJpeg || needHttpStatus) && (now - lastLocalIpRefreshUptime >= 5.0)) {
@@ -2298,7 +2315,13 @@ class DashboardRuntime private constructor(private val appContext: Context) {
                     _previewBitmap.value = bmp.copy(Bitmap.Config.ARGB_8888, false)
                 }
                 if (needHttpJpeg) {
-                    jpegBytes = renderer.encodeJpeg(bmp, quality = 80)
+                    val publicBitmap = if (renderer.lastFrameHadCustomBackground) {
+                        publicPreviewRenderer.setDynamicMapBackdrop(renderer.currentMapBackdrop())
+                        publicPreviewRenderer.renderFrame(
+                            snap, state.selectedTheme, state.dashboardModel.screenProfile, state.drawKeepoutGuides
+                        )
+                    } else bmp
+                    jpegBytes = renderer.encodeJpeg(publicBitmap, quality = 80)
                 }
             }
         }
